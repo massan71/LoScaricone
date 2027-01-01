@@ -4,6 +4,8 @@ App macOS nativa per scaricare file e cartelle dai link pubblici MEGA. Richiede 
 
 - Scelta dei file nelle cartelle, coda, pausa e ripresa anche dopo il riavvio
 - Se MEGA impone un'attesa per il limite di traffico, riprende da solo quando è finita
+- Icona nella barra dei menu con avanzamento, velocità e comandi principali
+- Limite di velocità per tutti i download insieme, modificabile al volo
 - Pulsante per tenere sveglio il Mac finché la coda non è finita
 - Notifica quando la coda finisce e avviso quando esce una nuova versione
 - Decifratura locale e verifica di integrità di ogni file

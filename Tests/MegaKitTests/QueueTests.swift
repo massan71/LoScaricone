@@ -143,6 +143,32 @@ extension Transfers {
         #expect(saved.suffix(3).allSatisfy { !$0.password && $0.vpn.password == "p" })
     }
 
+    @Test @MainActor func speedLimitIsRemembered() {
+        let q = Queue()
+        defer { q.close() }
+        #expect(q.manager.speedLimit == 0)
+        q.manager.speedLimit = 2_000_000
+        q.open()
+        #expect(q.manager.speedLimit == 2_000_000)
+    }
+
+    @Test @MainActor func menuBarSummary() {
+        func item(_ status: DownloadItem.Status, _ received: Int64, speed: Double = 0) -> DownloadItem {
+            let file = RemoteFile(source: .publicFile(handle: "AAAAAAAA"), key: FileKey(Data(count: 32))!, name: "a", folders: [], size: 1000)
+            let i = DownloadItem(.init(id: UUID(), file: file, directory: URL(fileURLWithPath: "/tmp"), status: status, result: nil, received: received))
+            i.speed = speed
+            return i
+        }
+        // I completati e quelli in pausa non contano.
+        let busy = QueueSummary([item(.completed, 1000), item(.paused, 0), item(.running, 500, speed: 2_000_000), item(.queued, 0)])
+        #expect(busy.fraction == 0.25 && busy.running == 1)
+        #expect(busy.title.contains("25") && busy.title.contains("2 MB/s"))
+        let until = Date()
+        let waiting = QueueSummary([item(.waiting(until: until), 500)])
+        #expect(waiting.title.isEmpty && waiting.waitingUntil == until)
+        #expect(QueueSummary([]).title.isEmpty)
+    }
+
     @Test @MainActor func failuresAreReported() async throws {
         let q = Queue()
         defer { q.close() }

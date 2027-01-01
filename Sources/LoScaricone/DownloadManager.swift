@@ -60,6 +60,11 @@ final class DownloadManager {
         didSet { defaults.set(parallel, forKey: "parallel"); schedule() }
     }
 
+    static let speedLimits: [Int64] = [500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000, 20_000_000, 50_000_000]
+    /// Byte al secondo per tutti i download insieme, 0 = nessun limite.
+    var speedLimit: Int64 { didSet { defaults.set(speedLimit, forKey: "speedLimit"); limiter.bytesPerSecond = speedLimit } }
+    private let limiter = RateLimiter()
+
     /// Tiene sveglio il Mac anche mentre si aspetta il limite di MEGA, non solo durante i download.
     var keepAwake: Bool { didSet { defaults.set(keepAwake, forKey: "keepAwake"); schedule() } }
     /// Vero finché l'app impedisce lo stop automatico.
@@ -91,11 +96,15 @@ final class DownloadManager {
         self.defaults = defaults
         self.endpoint = endpoint
         self.configuration = configuration
-        downloader = Downloader(client: client, configuration: configuration(vpn))
+        downloader = Downloader(client: client, limiter: limiter, configuration: configuration(vpn))
         let fm = FileManager.default
         destination = defaults.string(forKey: "destination").map { URL(fileURLWithPath: $0) }
             ?? fm.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
         keepAwake = defaults.bool(forKey: "keepAwake")
+        let saved = Int64(defaults.integer(forKey: "speedLimit"))
+        let speedLimit = Self.speedLimits.contains(saved) ? saved : 0
+        self.speedLimit = speedLimit
+        limiter.bytesPerSecond = speedLimit
         parallel = min(6, max(1, defaults.object(forKey: "parallel") as? Int ?? 2))
         try? fm.createDirectory(at: store.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: store),
@@ -185,7 +194,7 @@ final class DownloadManager {
         let passwordChanged = new.password != vpn.password
         vpn = new
         client = MegaClient(endpoint: endpoint, configuration: configuration(new))
-        downloader = Downloader(client: client, configuration: configuration(new))
+        downloader = Downloader(client: client, limiter: limiter, configuration: configuration(new))
         for item in items where item.status == .running {
             item.record.status = .queued
             item.task?.cancel()

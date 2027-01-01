@@ -21,6 +21,7 @@ final class FakeMega: URLProtocol, @unchecked Sendable {
         var failures: [Int] = []   // codici HTTP da restituire ai prossimi blocchi
         var failAfter = Int.max    // blocchi serviti prima del 509
         var urls = 0, served = 0
+        var base = "https://fake.test"
     }
     nonisolated(unsafe) static var state = State()
     static let lock = NSLock()
@@ -57,7 +58,7 @@ final class FakeMega: URLProtocol, @unchecked Sendable {
             if !s.nodes.isEmpty { return (200, try! JSONSerialization.data(withJSONObject: [["f": s.nodes]])) }
             Self.state.urls += 1
             return (200, try! JSONSerialization.data(withJSONObject: [[
-                "s": s.cipher.count, "at": attributes(s.name, key: s.key.aes), "g": "https://fake.test/dl/\(s.urls)",
+                "s": s.cipher.count, "at": attributes(s.name, key: s.key.aes), "g": "\(s.base)/dl/\(s.urls)",
             ]]))
         }
         if !s.failures.isEmpty { return (Self.state.failures.removeFirst(), Data()) }

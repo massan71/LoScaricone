@@ -84,7 +84,10 @@ struct ContentView: View {
             }
             Spacer()
             let speed = manager.items.reduce(0) { $0 + $1.speed }
-            if speed > 0 { Text("\(size(Int64(speed)))/s").monospacedDigit().foregroundStyle(.secondary) }
+            if speed > 0 {
+                Text("\(size(Int64(speed)))/s").monospacedDigit().foregroundStyle(.secondary)
+                    .help(manager.speedLimit > 0 ? "Limite: \(size(manager.speedLimit))/s" : "Nessun limite di velocità")
+            }
             if manager.items.contains(where: { $0.status == .completed }) {
                 Button("Togli completati") { manager.clearCompleted() }
             }
@@ -148,7 +151,7 @@ struct ItemRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.file.name).lineLimit(1).truncationMode(.middle)
                 if item.status != .completed { ProgressView(value: item.fraction) }
-                Text(detail).font(.caption).monospacedDigit().foregroundStyle(isFailed ? .red : .secondary)
+                Text(item.detail).font(.caption).monospacedDigit().foregroundStyle(isFailed ? .red : .secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             switch item.status {
@@ -175,19 +178,22 @@ struct ItemRow: View {
     }
 
     private var isFailed: Bool { if case .failed = item.status { true } else { false } }
+}
 
-    private var detail: String {
-        let amount = "\(size(item.record.received)) di \(size(item.file.size))"
-        switch item.status {
-        case .queued: return "In coda · \(size(item.file.size))"
+extension DownloadItem {
+    /// Stato e avanzamento in una riga.
+    var detail: String {
+        let amount = "\(size(record.received)) di \(size(file.size))"
+        switch status {
+        case .queued: return "In coda · \(size(file.size))"
         case .paused: return "In pausa · \(amount)"
         case .failed(let message): return message
         case .waiting(let until): return "Limite di traffico MEGA: riprende da solo alle \(DownloadReport.time(until)) · \(amount)"
-        case .completed: return "Completato e verificato · \(size(item.file.size))"
+        case .completed: return "Completato e verificato · \(size(file.size))"
         case .running:
-            guard item.speed > 1 else { return amount }
-            let left = Duration.seconds(Double(item.file.size - item.record.received) / item.speed)
-            return "\(amount) · \(size(Int64(item.speed)))/s · \(left.formatted(.units(allowed: [.hours, .minutes, .seconds], width: .narrow, maximumUnitCount: 2)))"
+            guard speed > 1 else { return amount }
+            let left = Duration.seconds(Double(file.size - record.received) / speed)
+            return "\(amount) · \(size(Int64(speed)))/s · \(left.formatted(.units(allowed: [.hours, .minutes, .seconds], width: .narrow, maximumUnitCount: 2)))"
         }
     }
 }

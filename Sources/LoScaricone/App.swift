@@ -16,6 +16,7 @@ struct LoScariconeApp: App {
     @State private var manager = DownloadManager.shared
     @AppStorage(Notifier.key) private var notifications = true
     @AppStorage(UpdateChecker.key) private var checkUpdates = true
+    @AppStorage("menuBar") private var menuBar = true
     @AppStorage("settingsTab") private var settingsTab = "generali"
 
     var body: some Scene {
@@ -38,10 +39,18 @@ struct LoScariconeApp: App {
                 Button("Togli i completati") { manager.clearCompleted() }
             }
         }
+        MenuBarExtra(isInserted: $menuBar) {
+            MenuBarPanel(manager: manager)
+        } label: {
+            MenuBarLabel(manager: manager)
+        }
+        .menuBarExtraStyle(.window)
         Settings {
             TabView(selection: $settingsTab) {
                 Form {
                     Stepper("Download contemporanei: \(manager.parallel)", value: $manager.parallel, in: 1...6)
+                    SpeedLimitPicker(manager: manager)
+                    Toggle("Mostra nella barra dei menu", isOn: $menuBar)
                     Toggle(isOn: $notifications) {
                         Text("Avvisami quando i download finiscono")
                         Text("Solo se Lo Scaricone non è in primo piano. Serve anche il consenso in Impostazioni di Sistema → Notifiche.")

@@ -116,9 +116,12 @@ public final class Downloader: Sendable {
     private let client: MegaClient
     private let session: URLSession
     private let connections: Int
+    private let limiter: RateLimiter
 
-    public init(client: MegaClient, connections: Int = 4, configuration: URLSessionConfiguration = .ephemeral) {
+    public init(client: MegaClient, connections: Int = 4, limiter: RateLimiter = RateLimiter(),
+                configuration: URLSessionConfiguration = .ephemeral) {
         self.client = client
+        self.limiter = limiter
         self.connections = connections
         configuration.httpMaximumConnectionsPerHost = 24
         configuration.timeoutIntervalForRequest = 45
@@ -177,9 +180,13 @@ public final class Downloader: Sendable {
                        progress: TransferProgress) async throws -> (plain: Data, macs: [Data]) {
         var attempt = 0
         var url = try await urls.url()
+        // Senza limite di velocità arriva in un pezzo solo. I pezzi già ricevuti restano validi se uno fallisce.
+        var received = Data()
         while true {
             do {
-                let range = url.appendingPathComponent("\(s.offset)-\(s.offset + Int64(s.length) - 1)")
+                let length = s.length == 0 ? 0 : try await limiter.next(s.length - received.count)
+                let start = s.offset + Int64(received.count)
+                let range = url.appendingPathComponent("\(start)-\(start + Int64(length) - 1)")
                 let observer = TaskObserver { progress.begin(s.index, $0) }
                 let (body, response) = try await session.data(for: URLRequest(url: range), delegate: observer)
                 let http = response as? HTTPURLResponse
@@ -188,12 +195,15 @@ public final class Downloader: Sendable {
                 case 509: throw MegaError.quota(seconds: http?.value(forHTTPHeaderField: "X-MEGA-Time-Left").flatMap(Int.init))
                 case let c: throw MegaError.http(c)
                 }
-                guard body.count == s.length else { throw URLError(.networkConnectionLost) }
-                let plain = try AES128.ctr(body, key: file.key.aes, nonce: file.key.nonce, offset: s.offset)
+                guard body.count == length else { throw URLError(.networkConnectionLost) }
+                received += body
+                attempt = 0
+                progress.end(s.index, adding: length)
+                guard received.count == s.length else { continue }
+                let plain = try AES128.ctr(received, key: file.key.aes, nonce: file.key.nonce, offset: s.offset)
                 let macs = try map.chunks[s.chunks].map { c in
                     try file.key.chunkMac(Data(plain[Int(c.lowerBound - s.offset)..<Int(c.upperBound - s.offset)]))
                 }
-                progress.end(s.index, adding: s.length)
                 return (plain, macs)
             } catch {
                 progress.end(s.index, adding: 0)
