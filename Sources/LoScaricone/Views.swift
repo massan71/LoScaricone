@@ -5,6 +5,7 @@ private func size(_ n: Int64) -> String { n.formatted(.byteCount(style: .file)) 
 
 struct ContentView: View {
     @Bindable var manager: DownloadManager
+    let updates: UpdateChecker
     @State private var text = ""
     @State private var targeted = false
     @Environment(\.openSettings) private var openSettings
@@ -44,6 +45,10 @@ struct ContentView: View {
                 List(manager.items) { ItemRow(item: $0, manager: manager) }
             }
             Divider()
+            if let version = updates.available {
+                UpdateBanner(version: version, updates: updates)
+                Divider()
+            }
             footer
         }
         .frame(minWidth: 540, minHeight: 320)
@@ -66,10 +71,13 @@ struct ContentView: View {
                 Label(manager.destination.lastPathComponent, systemImage: "folder")
             }
             .help("Salva in \(manager.destination.path)")
-            Button { settingsTab = "vpn"; openSettings() } label: {
-                Label(manager.vpn.enabled ? "VPN attiva" : "VPN", systemImage: manager.vpn.enabled ? "lock.shield.fill" : "lock.shield")
+            vpnMenu
+            Toggle(isOn: $manager.keepAwake) {
+                Label("Tieni sveglio il Mac", systemImage: manager.keepAwake ? "cup.and.saucer.fill" : "cup.and.saucer")
+                    .labelStyle(.iconOnly)
             }
-            .help(manager.vpn.enabled ? "Il traffico passa da \(manager.vpn.host)" : "Configura un account VPN")
+            .toggleStyle(.button)
+            .help("Tieni sveglio il Mac finché la coda non è finita, anche durante l’attesa del limite di MEGA. Con il coperchio chiuso va comunque in stop.")
             if let busy = manager.busy {
                 ProgressView().controlSize(.small)
                 Text(busy).foregroundStyle(.secondary)
@@ -82,6 +90,35 @@ struct ContentView: View {
             }
         }
         .padding(10)
+    }
+
+    /// Un clic accende o spegne la VPN, la freccia sceglie il server.
+    private var vpnMenu: some View {
+        let vpn = manager.vpn
+        return Menu {
+            Picker("Server", selection: Binding(get: { vpn.host }, set: { if !manager.connectVPN(to: $0) { openVPNSettings() } })) {
+                if vpn.isNord {
+                    ForEach(VPNSettings.nordHosts, id: \.host) { Text($0.name).tag($0.host) }
+                } else {
+                    Text(vpn.host.isEmpty ? "Nessun server" : vpn.host).tag(vpn.host)
+                }
+            }
+            .pickerStyle(.inline)
+            Divider()
+            Button("Impostazioni VPN…", action: openVPNSettings)
+        } label: {
+            Label(vpn.enabled ? "VPN: \(vpn.serverName)" : "VPN spenta", systemImage: vpn.enabled ? "lock.shield.fill" : "lock.shield")
+        } primaryAction: {
+            if !manager.toggleVPN() { openVPNSettings() }
+        }
+        .labelStyle(.titleAndIcon)
+        .fixedSize()
+        .help(vpn.enabled ? "Il traffico passa da \(vpn.host). Clic per spegnere la VPN." : "Clic per accendere la VPN, freccia per scegliere il server")
+    }
+
+    private func openVPNSettings() {
+        settingsTab = "vpn"
+        openSettings()
     }
 
     private func submit() {
@@ -116,6 +153,9 @@ struct ItemRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             switch item.status {
             case .running, .queued: icon("pause.fill", "Pausa") { manager.pause(item) }
+            case .waiting:
+                icon("arrow.clockwise", "Riprova subito") { manager.resume(item) }
+                icon("pause.fill", "Non riprendere da solo") { manager.pause(item) }
             case .paused, .failed: icon("arrow.clockwise", "Riprendi") { manager.resume(item) }
             case .completed:
                 icon("magnifyingglass", "Mostra nel Finder") {
@@ -142,6 +182,7 @@ struct ItemRow: View {
         case .queued: return "In coda · \(size(item.file.size))"
         case .paused: return "In pausa · \(amount)"
         case .failed(let message): return message
+        case .waiting(let until): return "Limite di traffico MEGA: riprende da solo alle \(DownloadReport.time(until)) · \(amount)"
         case .completed: return "Completato e verificato · \(size(item.file.size))"
         case .running:
             guard item.speed > 1 else { return amount }

@@ -3,9 +3,12 @@
 App macOS nativa per scaricare file e cartelle dai link pubblici MEGA. Richiede macOS 14 o successivo, senza dipendenze esterne.
 
 - Scelta dei file nelle cartelle, coda, pausa e ripresa anche dopo il riavvio
+- Se MEGA impone un'attesa per il limite di traffico, riprende da solo quando è finita
+- Pulsante per tenere sveglio il Mac finché la coda non è finita
+- Notifica quando la coda finisce e avviso quando esce una nuova versione
 - Decifratura locale e verifica di integrità di ogni file
 - Link presi da Safari: pulsante "Da Safari", menu Servizi o trascinamento
-- Traffico della sola app attraverso un proxy SOCKS5 autenticato, con server NordVPN preimpostati
+- Traffico della sola app attraverso un proxy SOCKS5 autenticato, con server NordVPN preimpostati: si accende e si cambia server dalla finestra principale
 
 I link devono contenere la chiave (la parte dopo `#`). L'accesso a un account MEGA non è supportato.
 
@@ -37,11 +40,15 @@ Usa un finto server MEGA. Per provare un link vero: `MEGA_LIVE_LINK='https://meg
 
 ## Pubblicare una versione
 
-Aggiorna `VERSION`, poi spingi il tag `v<versione>`: la CI esegue i test e crea la release. Infine aggiorna versione e sha256 del cask nel tap.
+Aggiorna `VERSION`, poi spingi il tag `v<versione>`: la CI esegue i test e crea la release. Il [tap](https://github.com/massan71/homebrew-tap) aggiorna da solo il cask entro circa un'ora; per farlo subito, avvia a mano il suo workflow "Aggiorna Lo Scaricone".
 
 ## Struttura
 
 - `Sources/MegaKit`: protocollo, cifratura, download
-- `Sources/LoScaricone`: interfaccia, Safari, VPN
+- `Sources/LoScaricone`: interfaccia, coda, Safari, VPN, notifiche, aggiornamenti
+
+## Licenza
+
+[MIT](LICENSE).
 
 Progetto indipendente, non affiliato a MEGA o NordVPN. Scarica solo contenuti che hai il diritto di scaricare.

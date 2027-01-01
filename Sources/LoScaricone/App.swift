@@ -4,6 +4,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let services = ServiceProvider()
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.servicesProvider = services
+        Notifier.start()
+        UpdateChecker.shared.start()
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { false }
 }
@@ -12,14 +14,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct LoScariconeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var manager = DownloadManager.shared
+    @AppStorage(Notifier.key) private var notifications = true
+    @AppStorage(UpdateChecker.key) private var checkUpdates = true
     @AppStorage("settingsTab") private var settingsTab = "generali"
 
     var body: some Scene {
         Window("Lo Scaricone", id: "main") {
-            ContentView(manager: manager)
+            ContentView(manager: manager, updates: .shared)
         }
         .defaultSize(width: 680, height: 480)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Controlla aggiornamenti…") { Task { await UpdateChecker.shared.checkNow() } }
+            }
             CommandMenu("Download") {
                 Button("Prendi dalla scheda di Safari") { manager.addFromSafari(allTabs: false) }
                     .keyboardShortcut("l", modifiers: [.command, .shift])
@@ -35,6 +42,15 @@ struct LoScariconeApp: App {
             TabView(selection: $settingsTab) {
                 Form {
                     Stepper("Download contemporanei: \(manager.parallel)", value: $manager.parallel, in: 1...6)
+                    Toggle(isOn: $notifications) {
+                        Text("Avvisami quando i download finiscono")
+                        Text("Solo se Lo Scaricone non è in primo piano. Serve anche il consenso in Impostazioni di Sistema → Notifiche.")
+                    }
+                    .onChange(of: notifications) { if notifications { Notifier.requestPermission() } }
+                    Toggle(isOn: $checkUpdates) {
+                        Text("Controlla se c’è una nuova versione")
+                        Text("Una volta al giorno, su GitHub. Non installa nulla da solo.")
+                    }
                 }
                 .formStyle(.grouped)
                 .tabItem { Label("Generali", systemImage: "gearshape") }

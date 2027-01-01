@@ -7,6 +7,6 @@ let package = Package(
     targets: [
         .target(name: "MegaKit"),
         .executableTarget(name: "LoScaricone", dependencies: ["MegaKit"]),
-        .testTarget(name: "MegaKitTests", dependencies: ["MegaKit"]),
+        .testTarget(name: "MegaKitTests", dependencies: ["MegaKit", "LoScaricone"]),
     ]
 )

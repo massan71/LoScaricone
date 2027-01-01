@@ -41,14 +41,18 @@ struct VPNSettings: Equatable {
         return s
     }
 
-    /// Restituisce false se la password non è stata salvata nel Portachiavi.
-    func save() -> Bool {
+    var isNord: Bool { Self.nordHosts.contains { $0.host == host } }
+    var serverName: String { Self.nordHosts.first { $0.host == host }?.name ?? host }
+
+    /// Restituisce false se la password non è stata salvata nel Portachiavi. Se non è cambiata non va riscritta:
+    /// potrebbe essere vuota solo perché il Portachiavi ne ha negato la lettura.
+    func save(password changed: Bool) -> Bool {
         let d = UserDefaults.standard
         d.set(enabled, forKey: "vpnEnabled")
         d.set(host, forKey: "vpnHost")
         d.set(port, forKey: "vpnPort")
         d.set(user, forKey: "vpnUser")
-        return Keychain.write(password)
+        return !changed || Keychain.write(password)
     }
 }
 
@@ -87,7 +91,7 @@ struct VPNView: View {
     init(manager: DownloadManager) {
         self.manager = manager
         _draft = State(initialValue: manager.vpn)
-        _custom = State(initialValue: !VPNSettings.nordHosts.contains { $0.host == manager.vpn.host })
+        _custom = State(initialValue: !manager.vpn.isNord)
     }
 
     var body: some View {
@@ -138,6 +142,8 @@ struct VPNView: View {
         }
         .formStyle(.grouped)
         .onChange(of: draft) { message = nil }
+        // Cambiata dalla finestra principale: qui non deve restare la versione vecchia.
+        .onChange(of: manager.vpn) { draft = manager.vpn }
     }
 
     private func test() {

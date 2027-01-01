@@ -30,7 +30,9 @@ public actor MegaClient {
     private let session: URLSession
     private var sequence = Int.random(in: 0..<1_000_000_000)
 
-    public init(endpoint: URL = URL(string: "https://g.api.mega.co.nz/cs")!,
+    public static let defaultEndpoint = URL(string: "https://g.api.mega.co.nz/cs")!
+
+    public init(endpoint: URL = defaultEndpoint,
                 configuration: URLSessionConfiguration = .ephemeral) {
         self.endpoint = endpoint
         session = URLSession(configuration: configuration)

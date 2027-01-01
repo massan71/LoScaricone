@@ -1,0 +1,182 @@
+import Foundation
+import Testing
+@testable import LoScaricone
+@testable import MegaKit
+
+/// Dentro Transfers perché usa lo stesso finto server, una prova alla volta.
+extension Transfers {
+    @MainActor final class Queue {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "scaricone-test-\(UUID().uuidString)"
+        var reports: [DownloadReport] = []
+        var clock = Date()
+        private(set) var manager: DownloadManager!
+
+        init() { open() }
+        /// Come chiudere e riaprire l'app: resta solo ciò che è salvato su disco.
+        func open() {
+            manager = DownloadManager(store: dir.appendingPathComponent("coda.json"), vpn: VPNSettings(),
+                                      defaults: UserDefaults(suiteName: suite)!, endpoint: URL(string: "https://fake.test/cs")!,
+                                      configuration: { _ in FakeMega.configuration })
+            manager.now = { [unowned self] in clock }
+            manager.notify = { [unowned self] in reports.append($0) }
+            manager.destination = dir
+            manager.parallel = 1
+        }
+        func close() {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        func wait(_ condition: () -> Bool) async throws {
+            for _ in 0..<1000 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(condition())
+        }
+        var idle: Bool { manager.items.allSatisfy { $0.task == nil } }
+    }
+
+    static func files(_ count: Int, _ plain: Data) throws -> [RemoteFile] {
+        _ = try FakeMega.load(name: "x", plain: plain)
+        return (1...count).map {
+            RemoteFile(source: .publicFile(handle: "FILE000\($0)"), key: FakeMega.state.key, name: "\($0).bin", folders: [], size: Int64(plain.count))
+        }
+    }
+
+    @Test @MainActor func quotaResumesByItself() async throws {
+        let plain = random(12_000_000), q = Queue()
+        defer { q.close() }
+        let files = try Self.files(2, plain)
+        FakeMega.state.failAfter = 2
+        q.manager.enqueue(files)
+        try await q.wait { q.idle }
+
+        // Aspettano entrambi, anche il secondo che non era partito, e c'è un solo avviso.
+        let until = q.clock.addingTimeInterval(630)
+        #expect(q.manager.items.map(\.waitingUntil) == [until, until])
+        #expect(q.reports.map(\.title) == ["Download in attesa"])
+
+        // Prima dell'ora indicata non riparte; "Riprendi tutto" non forza l'attesa.
+        let served = FakeMega.state.served, urls = FakeMega.state.urls
+        q.clock += 600
+        q.manager.wakeWaiting()
+        q.manager.resumeAll()
+        #expect(q.idle && FakeMega.state.served == served && FakeMega.state.urls == urls)
+
+        // Limite ancora attivo: nuova attesa, senza un altro avviso.
+        q.clock += 31
+        q.manager.wakeWaiting()
+        try await q.wait { q.idle }
+        #expect(q.manager.items.allSatisfy { $0.waitingUntil == q.clock.addingTimeInterval(630) })
+        #expect(q.reports.count == 1)
+
+        // L'app viene riaperta quando il limite è finito.
+        FakeMega.state.failAfter = .max
+        q.open()
+        #expect(q.manager.items.count == 2)
+        q.clock += 631
+        q.manager.isOnline = { false }
+        q.manager.wakeWaiting()
+        #expect(q.idle && q.manager.items.allSatisfy { $0.waitingUntil != nil })
+        q.manager.isOnline = { true }
+        q.manager.wakeWaiting()
+        try await q.wait { q.manager.items.allSatisfy { $0.status == .completed } && q.idle }
+        for name in ["1.bin", "2.bin"] { #expect(try Data(contentsOf: q.dir.appendingPathComponent(name)) == plain) }
+        #expect(q.reports.last?.title == "2 download completati")
+        #expect(q.reports.count == 2)
+    }
+
+    @Test @MainActor func pauseStopsTheAutomaticResume() async throws {
+        let q = Queue()
+        defer { q.close() }
+        let files = try Self.files(1, random(1000))
+        FakeMega.state.failAfter = 0
+        q.manager.enqueue(files)
+        try await q.wait { q.idle }
+        q.manager.pauseAll()
+        q.clock += 9999
+        q.manager.wakeWaiting()
+        #expect(q.manager.items[0].status == .paused)
+        // "Riprova subito" invece parte senza aspettare.
+        FakeMega.state.failAfter = .max
+        q.manager.resume(q.manager.items[0])
+        try await q.wait { q.manager.items[0].status == .completed }
+    }
+
+    @Test @MainActor func keepAwakeWhileWaiting() async throws {
+        let q = Queue()
+        defer { q.close() }
+        let files = try Self.files(1, random(1000))
+        FakeMega.state.failAfter = 0
+        q.manager.enqueue(files)
+        #expect(q.manager.isPreventingSleep)
+        try await q.wait { q.idle }
+        #expect(!q.manager.isPreventingSleep)
+        q.manager.keepAwake = true
+        #expect(q.manager.isPreventingSleep)
+        // La scelta resta dopo il riavvio, ma a coda ferma il Mac può dormire.
+        q.open()
+        #expect(q.manager.keepAwake && q.manager.isPreventingSleep)
+        q.manager.pauseAll()
+        q.manager.keepAwake = true
+        #expect(!q.manager.isPreventingSleep)
+    }
+
+    @Test @MainActor func vpnFromTheMainWindow() {
+        let q = Queue()
+        defer { q.close() }
+        var saved: [(vpn: VPNSettings, password: Bool)] = []
+        q.manager.saveVPN = { saved.append(($0, $1)); return true }
+        let other = VPNSettings.nordHosts[2].host
+
+        // Senza credenziali non si accende, ma il server scelto resta.
+        #expect(!q.manager.toggleVPN() && saved.isEmpty)
+        #expect(!q.manager.connectVPN(to: other))
+        #expect(!q.manager.vpn.enabled && q.manager.vpn.host == other)
+
+        var full = q.manager.vpn
+        full.user = "u"
+        full.password = "p"
+        #expect(q.manager.applyVPN(full) && saved.last?.password == true)
+        #expect(q.manager.toggleVPN() && q.manager.vpn.enabled)
+        #expect(q.manager.toggleVPN() && !q.manager.vpn.enabled)
+        #expect(q.manager.connectVPN(to: VPNSettings.nordHosts[1].host) && q.manager.vpn.enabled)
+        // Accendere, spegnere e cambiare server non riscrivono la password.
+        #expect(saved.suffix(3).allSatisfy { !$0.password && $0.vpn.password == "p" })
+    }
+
+    @Test @MainActor func failuresAreReported() async throws {
+        let q = Queue()
+        defer { q.close() }
+        let files = try Self.files(1, random(500_000))
+        FakeMega.state.cipher[1000] ^= 1
+        q.manager.enqueue(files)
+        try await q.wait { q.idle }
+        #expect(q.reports.map(\.title) == ["Download non riuscito"])
+        #expect(q.reports.first?.body == "1.bin")
+    }
+}
+
+/// Una coda salvata dalla 1.0.0 deve restare leggibile.
+@Test func oldQueueStillLoads() throws {
+    let key = Data(count: 32).base64EncodedString()
+    let json = """
+    [{"id":"CCFC1163-8A2B-4106-8392-64881F2976AF","received":5,"directory":"file:///tmp/","status":{"failed":{"_0":"x"}},
+      "file":{"name":"a","size":9,"folders":[],"key":{"raw":"\(key)"},"source":{"publicFile":{"handle":"AAAAAAAA"}}}}]
+    """
+    let records = try JSONDecoder().decode([DownloadItem.Record].self, from: Data(json.utf8))
+    #expect(records[0].status == .failed("x"))
+}
+
+@Test func updateVersions() {
+    #expect(UpdateChecker.version(inCask: "cask \"loscaricone\" do\n  version \"1.10.0\"\n  sha256 \"x\"") == "1.10.0")
+    #expect(UpdateChecker.version(inCask: "<html>404</html>") == nil)
+    #expect(UpdateChecker.isNewer("1.10.0", than: "1.9.2"))
+    #expect(!UpdateChecker.isNewer("1.1.0", than: "1.1.0"))
+    #expect(!UpdateChecker.isNewer("1.0.0", than: "1.1.0"))
+}
+
+@Test func reportTexts() {
+    let r = DownloadReport(completed: ["a", "b", "c", "d", "e"])
+    #expect(r.title == "5 download completati" && r.body == "a, b, c e altri 2")
+    #expect(DownloadReport().isEmpty)
+    #expect(DownloadReport(waitingUntil: .now, announcedWait: true).isEmpty)
+}

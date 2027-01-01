@@ -1,10 +1,15 @@
 import AppKit
 import MegaKit
+import Network
 import Observation
 
 @MainActor @Observable
 final class DownloadItem: Identifiable {
-    enum Status: Codable, Equatable { case queued, running, paused, completed, failed(String) }
+    enum Status: Codable, Equatable {
+        case queued, running, paused, completed, failed(String)
+        /// Limite di traffico MEGA: riparte da solo a quell'ora.
+        case waiting(until: Date)
+    }
     struct Record: Codable {
         var id: UUID, file: RemoteFile, directory: URL, status: Status, result: URL?, received: Int64
     }
@@ -18,6 +23,7 @@ final class DownloadItem: Identifiable {
     init(_ r: Record) { record = r; id = r.id }
     var file: RemoteFile { record.file }
     var status: Status { record.status }
+    var waitingUntil: Date? { if case .waiting(let d) = status { d } else { nil } }
     var fraction: Double {
         if status == .completed { return 1 }
         return file.size > 0 ? min(1, Double(record.received) / Double(file.size)) : 0
@@ -33,38 +39,65 @@ struct Proposal: Identifiable {
 
 @MainActor @Observable
 final class DownloadManager {
-    static let shared = DownloadManager()
+    static let shared: DownloadManager = {
+        let manager = DownloadManager(
+            store: URL.applicationSupportDirectory.appending(path: "Lo Scaricone/coda.json"), vpn: .load())
+        manager.notify = Notifier.send
+        manager.onEnqueue = Notifier.requestPermission
+        manager.saveVPN = { $0.save(password: $1) }
+        let network = NWPathMonitor()
+        network.start(queue: .global(qos: .utility))
+        manager.isOnline = { network.currentPath.status != .unsatisfied }
+        return manager
+    }()
 
     private(set) var items: [DownloadItem] = []
     private(set) var busy: String?
     var proposal: Proposal?
     var alert: String?
-    var destination: URL { didSet { UserDefaults.standard.set(destination.path, forKey: "destination") } }
+    var destination: URL { didSet { defaults.set(destination.path, forKey: "destination") } }
     var parallel: Int {
-        didSet { UserDefaults.standard.set(parallel, forKey: "parallel"); schedule() }
+        didSet { defaults.set(parallel, forKey: "parallel"); schedule() }
     }
+
+    /// Tiene sveglio il Mac anche mentre si aspetta il limite di MEGA, non solo durante i download.
+    var keepAwake: Bool { didSet { defaults.set(keepAwake, forKey: "keepAwake"); schedule() } }
+    /// Vero finché l'app impedisce lo stop automatico.
+    private(set) var isPreventingSleep = false
 
     private(set) var vpn: VPNSettings
     private var client: MegaClient
     private var downloader: Downloader
     private let store: URL
+    private let defaults: UserDefaults
+    private let endpoint: URL
+    private let configuration: (VPNSettings) -> URLSessionConfiguration
     private var timer: Timer?
     private var activity: NSObjectProtocol?
+    @ObservationIgnored private var report = DownloadReport()
+    @ObservationIgnored var notify: @MainActor (DownloadReport) -> Void = { _ in }
+    @ObservationIgnored var onEnqueue: @MainActor () -> Void = {}
+    /// Riceve le impostazioni e se va riscritta anche la password; falso se il Portachiavi la rifiuta.
+    @ObservationIgnored var saveVPN: @MainActor (VPNSettings, Bool) -> Bool = { _, _ in true }
+    @ObservationIgnored var isOnline: () -> Bool = { true }
+    @ObservationIgnored var now: () -> Date = { Date() }
 
-    private init() {
-        let vpn = VPNSettings.load()
-        let client = MegaClient(configuration: vpn.sessionConfiguration)
+    init(store: URL, vpn: VPNSettings, defaults: UserDefaults = .standard, endpoint: URL = MegaClient.defaultEndpoint,
+         configuration: @escaping (VPNSettings) -> URLSessionConfiguration = { $0.sessionConfiguration }) {
+        let client = MegaClient(endpoint: endpoint, configuration: configuration(vpn))
         self.vpn = vpn
         self.client = client
-        downloader = Downloader(client: client, configuration: vpn.sessionConfiguration)
-        let fm = FileManager.default, defaults = UserDefaults.standard
+        self.store = store
+        self.defaults = defaults
+        self.endpoint = endpoint
+        self.configuration = configuration
+        downloader = Downloader(client: client, configuration: configuration(vpn))
+        let fm = FileManager.default
         destination = defaults.string(forKey: "destination").map { URL(fileURLWithPath: $0) }
             ?? fm.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+        keepAwake = defaults.bool(forKey: "keepAwake")
         parallel = min(6, max(1, defaults.object(forKey: "parallel") as? Int ?? 2))
-        let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Lo Scaricone")
-        try? fm.createDirectory(at: support, withIntermediateDirectories: true)
-        store = support.appendingPathComponent("coda.json")
+        try? fm.createDirectory(at: store.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: store),
            let records = try? JSONDecoder().decode([DownloadItem.Record].self, from: data) {
             items = records.map { r in
@@ -122,6 +155,7 @@ final class DownloadManager {
     }
 
     func enqueue(_ files: [RemoteFile]) {
+        onEnqueue()
         for f in files {
             let dir = f.folders.reduce(destination) { $0.appendingPathComponent($1) }
             // Stesso file nella stessa cartella: due copie in corso userebbero lo stesso parziale.
@@ -148,14 +182,33 @@ final class DownloadManager {
 
     /// Applica subito le impostazioni: i download in corso ripartono sulla nuova connessione.
     func applyVPN(_ new: VPNSettings) -> Bool {
+        let passwordChanged = new.password != vpn.password
         vpn = new
-        client = MegaClient(configuration: new.sessionConfiguration)
-        downloader = Downloader(client: client, configuration: new.sessionConfiguration)
+        client = MegaClient(endpoint: endpoint, configuration: configuration(new))
+        downloader = Downloader(client: client, configuration: configuration(new))
         for item in items where item.status == .running {
             item.record.status = .queued
             item.task?.cancel()
         }
-        return new.save()
+        return saveVPN(new, passwordChanged)
+    }
+
+    /// Accende o spegne la VPN. Falso se prima vanno inserite le credenziali.
+    func toggleVPN() -> Bool {
+        var new = vpn
+        new.enabled.toggle()
+        guard !new.enabled || new.isComplete else { return false }
+        _ = applyVPN(new)
+        return true
+    }
+
+    /// Passa a un altro server e accende la VPN. Falso se prima vanno inserite le credenziali.
+    func connectVPN(to host: String) -> Bool {
+        var new = vpn
+        new.host = host
+        new.enabled = new.isComplete
+        if new != vpn { _ = applyVPN(new) }
+        return new.enabled
     }
 
     // MARK: Coda
@@ -166,17 +219,40 @@ final class DownloadManager {
             start(item)
             running += 1
         }
-        if running > 0, timer == nil {
-            timer = .scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
-                MainActor.assumeIsolated { DownloadManager.shared.tick() }
-            }
-            activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Download in corso")
-        } else if running == 0, timer != nil {
-            timer?.invalidate()
-            timer = nil
-            if let activity { ProcessInfo.processInfo.endActivity(activity) }
-            activity = nil
+        let waiting = items.contains { $0.waitingUntil != nil }
+        setTimer(every: running > 0 ? 0.5 : waiting ? 15 : nil, awake: running > 0 || (waiting && keepAwake))
+        if running == 0 {
+            report.waitingUntil = items.compactMap(\.waitingUntil).min()
+            if !report.isEmpty { notify(report) }
+            report = DownloadReport(announcedWait: waiting)
         }
+    }
+
+    /// Con dei download in corso il Mac resta sveglio. Durante un'attesa può dormire, se `keepAwake` è spento:
+    /// al risveglio si riparte.
+    private func setTimer(every interval: TimeInterval?, awake: Bool) {
+        guard timer?.timeInterval != interval || isPreventingSleep != awake else { return }
+        isPreventingSleep = awake
+        timer?.invalidate()
+        timer = nil
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = nil
+        guard let interval else { return }
+        timer = .scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: awake ? .userInitiated : .userInitiatedAllowingIdleSystemSleep, reason: "Download")
+    }
+
+    /// Rimette in coda chi ha finito di aspettare il limite di traffico. Al risveglio del Mac la rete può
+    /// non essere ancora pronta: in quel caso si riprova al giro dopo, invece di far fallire il download.
+    func wakeWaiting() {
+        let due = items.filter { item in item.waitingUntil.map { $0 <= now() } ?? false }
+        guard !due.isEmpty, isOnline() else { return }
+        due.forEach { $0.record.status = .queued }
+        save()
+        schedule()
     }
 
     private func start(_ item: DownloadItem) {
@@ -189,8 +265,17 @@ final class DownloadManager {
             do {
                 item.record.result = try await downloader.download(item.file, into: item.record.directory, progress: item.progress)
                 outcome = .completed
+                report.completed.append(item.file.name)
+                report.result = item.record.result
             } catch {
-                outcome = Task.isCancelled ? .paused : .failed(describe(error))
+                if Task.isCancelled {
+                    outcome = .paused
+                } else if case MegaError.quota(let seconds) = error {
+                    outcome = .waiting(until: waitForQuota(seconds))
+                } else {
+                    outcome = .failed(describe(error))
+                    report.failed.append(item.file.name)
+                }
             }
             item.record.received = item.progress.bytes
             // "Riprendi" premuto mentre la pausa si stava ancora completando: resta in coda.
@@ -204,7 +289,19 @@ final class DownloadManager {
         save()
     }
 
+    /// Il limite vale per tutta la connessione: aspettano anche gli altri file in coda, senza insistere con MEGA.
+    private func waitForQuota(_ seconds: Int?) -> Date {
+        // Senza un'indicazione di MEGA si riprova dopo mezz'ora.
+        let wait = seconds.flatMap { $0 > 0 ? $0 : nil } ?? 1800
+        let until = now().addingTimeInterval(Double(wait) + 30)
+        for other in items where other.status == .queued && other.task == nil {
+            other.record.status = .waiting(until: until)
+        }
+        return until
+    }
+
     private func tick() {
+        wakeWaiting()
         let now = Date()
         for item in items where item.status == .running {
             let bytes = item.progress.bytes
@@ -220,7 +317,7 @@ final class DownloadManager {
     }
 
     func pause(_ item: DownloadItem) {
-        guard item.status == .running || item.status == .queued else { return }
+        guard item.status == .running || item.status == .queued || item.waitingUntil != nil else { return }
         item.record.status = .paused
         item.task?.cancel()
         save()
@@ -228,7 +325,7 @@ final class DownloadManager {
 
     func resume(_ item: DownloadItem) {
         switch item.status {
-        case .paused, .failed: item.record.status = .queued
+        case .paused, .failed, .waiting: item.record.status = .queued
         default: return
         }
         save()
@@ -249,7 +346,8 @@ final class DownloadManager {
     }
 
     func pauseAll() { items.forEach(pause) }
-    func resumeAll() { items.forEach(resume) }
+    /// Chi aspetta il limite di MEGA riparte da solo: qui non lo si forza.
+    func resumeAll() { items.filter { $0.waitingUntil == nil }.forEach(resume) }
     func clearCompleted() { items.removeAll { $0.status == .completed }; save() }
 
     private func save() {
