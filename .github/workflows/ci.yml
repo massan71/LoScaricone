@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Un solo job: i runner macOS sono spesso esauriti e chiederne due raddoppia l'attesa.
+  build:
+    name: Test e build
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Il tag corrisponde a VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "$GITHUB_REF_NAME" = "v$(cat VERSION)"
+      - run: swift --version
+      - run: swift test
+      - name: Compila l'app universale
+        run: UNIVERSAL=1 ./build.sh
+      - name: Verifica il bundle
+        run: |
+          APP="dist/Lo Scaricone.app"
+          codesign --verify --strict "$APP"
+          plutil -lint "$APP/Contents/Info.plist"
+          for arch in arm64 x86_64; do lipo "$APP/Contents/MacOS/LoScaricone" -verify_arch $arch; done
+      - run: ditto -c -k --norsrc --noextattr --keepParent "dist/Lo Scaricone.app" "LoScaricone-$(cat VERSION).zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LoScaricone
+          path: LoScaricone-*.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: LoScaricone
+      # Se la release è già stata pubblicata a mano non la tocca.
+      - run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" ||
+            gh release create "$GITHUB_REF_NAME" LoScaricone-*.zip --repo "$GITHUB_REPOSITORY" --title "Lo Scaricone ${GITHUB_REF_NAME#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,12 +1,15 @@
 #!/bin/zsh
-# Crea "dist/Lo Scaricone.app"
+# Crea "dist/Lo Scaricone.app". UNIVERSAL=1 compila per Apple silicon e Intel.
 set -euo pipefail
 cd "${0:A:h}"
-swift build -c release --product LoScaricone
+VERSION="$(<VERSION)"
+ARCHS=()
+[[ "${UNIVERSAL:-0}" == 1 ]] && ARCHS=(--arch arm64 --arch x86_64)
+swift build -c release --product LoScaricone $ARCHS
 APP="dist/Lo Scaricone.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$(swift build -c release --show-bin-path)/LoScaricone" "$APP/Contents/MacOS/"
+cp "$(swift build -c release $ARCHS --show-bin-path)/LoScaricone" "$APP/Contents/MacOS/"
 ICONS="$(mktemp -d)/icona.iconset"; mkdir "$ICONS"
 swift Scripts/icona.swift "$ICONS"
 iconutil -c icns "$ICONS" -o "$APP/Contents/Resources/AppIcon.icns"
@@ -14,14 +17,14 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>local.loscaricone</string>
+  <key>CFBundleIdentifier</key><string>net.sangalli.LoScaricone</string>
   <key>CFBundleName</key><string>Lo Scaricone</string>
   <key>CFBundleDisplayName</key><string>Lo Scaricone</string>
   <key>CFBundleExecutable</key><string>LoScaricone</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+  <key>CFBundleVersion</key><string>@VERSION@</string>
   <key>CFBundleDevelopmentRegion</key><string>it</string>
   <key>CFBundleLocalizations</key><array><string>it</string></array>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
@@ -38,6 +41,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   </dict></array>
 </dict></plist>
 PLIST
+sed -i '' "s/@VERSION@/$VERSION/" "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 codesign --force --sign - "$APP"
 codesign --verify --strict "$APP"

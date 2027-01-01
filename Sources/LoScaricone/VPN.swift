@@ -118,6 +118,8 @@ struct VPNView: View {
                     Text("Solo il traffico di Lo Scaricone passa da qui. Se la VPN non risponde i download si fermano: l’app non torna mai alla connessione diretta.")
                 }
                 .font(.caption).foregroundStyle(.secondary)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack {
                 if testing { ProgressView().controlSize(.small) }
