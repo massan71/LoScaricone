@@ -5,7 +5,8 @@ struct QueueSummary: Equatable {
     var fraction = 0.0
     var speed = 0.0
     var running = 0
-    var waitingUntil: Date?
+    /// C'è una coda, ma è ferma ad aspettare il limite di MEGA o la fascia oraria.
+    var isWaiting = false
 
     @MainActor init(_ items: [DownloadItem]) {
         let open = items.filter { [.running, .queued].contains($0.status) || $0.waitingUntil != nil }
@@ -13,7 +14,7 @@ struct QueueSummary: Equatable {
         if total > 0 { fraction = min(1, Double(open.reduce(Int64(0)) { $0 + $1.record.received }) / Double(total)) }
         speed = open.reduce(0) { $0 + $1.speed }
         running = open.count { $0.status == .running }
-        waitingUntil = running == 0 ? open.compactMap(\.waitingUntil).min() : nil
+        isWaiting = running == 0 && !open.isEmpty
     }
 
     /// Vuoto quando non c'è nulla in corso: resta solo l'icona.
@@ -23,7 +24,7 @@ struct QueueSummary: Equatable {
         return speed > 1 ? "\(percent) · \(Int64(speed).formatted(.byteCount(style: .file)))/s" : percent
     }
     var icon: String {
-        running > 0 ? "arrow.down.circle.fill" : waitingUntil != nil ? "clock" : "arrow.down.circle"
+        running > 0 ? "arrow.down.circle.fill" : isWaiting ? "clock" : "arrow.down.circle"
     }
 }
 
@@ -54,6 +55,7 @@ struct MenuBarPanel: View {
             if open.count > Self.maxRows {
                 Text("e altri \(open.count - Self.maxRows)").font(.caption).foregroundStyle(.secondary)
             }
+            if manager.isHeld { HeldBanner(manager: manager) }
             Divider()
             SpeedLimitPicker(manager: manager)
             Toggle("Tieni sveglio il Mac", isOn: $manager.keepAwake)

@@ -2,6 +2,7 @@ import AppKit
 import MegaKit
 import Network
 import Observation
+import SwiftUI
 
 @MainActor @Observable
 final class DownloadItem: Identifiable {
@@ -65,6 +66,12 @@ final class DownloadManager {
     var speedLimit: Int64 { didSet { defaults.set(speedLimit, forKey: "speedLimit"); limiter.bytesPerSecond = speedLimit } }
     private let limiter = RateLimiter()
 
+    var window: TimeWindow { didSet { window.save(defaults); ignoringWindow = false; enforceWindow(); schedule() } }
+    /// "Scarica adesso": vale finché la coda non è finita.
+    private var ignoringWindow = false
+    /// Vero se ci sono download fermi solo perché si è fuori dalla fascia oraria.
+    private(set) var isHeld = false
+
     /// Tiene sveglio il Mac anche mentre si aspetta il limite di MEGA, non solo durante i download.
     var keepAwake: Bool { didSet { defaults.set(keepAwake, forKey: "keepAwake"); schedule() } }
     /// Vero finché l'app impedisce lo stop automatico.
@@ -101,6 +108,7 @@ final class DownloadManager {
         destination = defaults.string(forKey: "destination").map { URL(fileURLWithPath: $0) }
             ?? fm.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
         keepAwake = defaults.bool(forKey: "keepAwake")
+        window = .load(defaults)
         let saved = Int64(defaults.integer(forKey: "speedLimit"))
         let speedLimit = Self.speedLimits.contains(saved) ? saved : 0
         self.speedLimit = speedLimit
@@ -195,10 +203,7 @@ final class DownloadManager {
         vpn = new
         client = MegaClient(endpoint: endpoint, configuration: configuration(new))
         downloader = Downloader(client: client, limiter: limiter, configuration: configuration(new))
-        for item in items where item.status == .running {
-            item.record.status = .queued
-            item.task?.cancel()
-        }
+        items.filter { $0.status == .running }.forEach(requeue)
         return saveVPN(new, passwordChanged)
     }
 
@@ -224,17 +229,61 @@ final class DownloadManager {
 
     private func schedule() {
         var running = items.count { $0.task != nil }
-        for item in items where running < parallel && item.status == .queued && item.task == nil {
+        let allowed = isAllowedNow
+        for item in items where allowed && running < parallel && item.status == .queued && item.task == nil {
             start(item)
             running += 1
         }
         let waiting = items.contains { $0.waitingUntil != nil }
-        setTimer(every: running > 0 ? 0.5 : waiting ? 15 : nil, awake: running > 0 || (waiting && keepAwake))
+        isHeld = !allowed && items.contains { $0.status == .queued }
+        if running == 0, !waiting, !isHeld { ignoringWindow = false }
+        let idle = waiting || isHeld
+        setTimer(every: running > 0 ? 0.5 : idle ? 15 : nil, awake: running > 0 || (idle && keepAwake))
         if running == 0 {
             report.waitingUntil = items.compactMap(\.waitingUntil).min()
             if !report.isEmpty { notify(report) }
             report = DownloadReport(announcedWait: waiting)
         }
+    }
+
+    private var isAllowedNow: Bool { ignoringWindow || window.allows(now()) }
+
+    /// Torna in coda conservando ciò che è già su disco.
+    private func requeue(_ item: DownloadItem) {
+        item.record.status = .queued
+        item.task?.cancel()
+    }
+
+    /// Ferma i download quando la fascia oraria finisce e li fa ripartire quando comincia.
+    func enforceWindow() {
+        if !isAllowedNow {
+            items.filter { $0.status == .running }.forEach(requeue)
+        } else if isHeld {
+            schedule()
+        }
+    }
+
+    func downloadNow() {
+        ignoringWindow = true
+        schedule()
+    }
+
+    /// Sposta i file nella coda. Chi finisce in cima parte subito: se serve, lascia il posto l'ultimo in corso.
+    func move(from source: IndexSet, to destination: Int) {
+        items.move(fromOffsets: source, toOffset: destination)
+        let first = Set(items.filter { $0.status == .running || $0.status == .queued }.prefix(parallel).map(\.id))
+        items.filter { $0.status == .running && !first.contains($0.id) }.forEach(requeue)
+        save()
+        schedule()
+    }
+
+    func moveToTop(_ item: DownloadItem) {
+        guard let i = items.firstIndex(where: { $0.id == item.id }) else { return }
+        move(from: [i], to: 0)
+    }
+    func moveToBottom(_ item: DownloadItem) {
+        guard let i = items.firstIndex(where: { $0.id == item.id }) else { return }
+        move(from: [i], to: items.count)
     }
 
     /// Con dei download in corso il Mac resta sveglio. Durante un'attesa può dormire, se `keepAwake` è spento:
@@ -311,6 +360,7 @@ final class DownloadManager {
 
     private func tick() {
         wakeWaiting()
+        enforceWindow()
         let now = Date()
         for item in items where item.status == .running {
             let bytes = item.progress.bytes

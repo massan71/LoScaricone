@@ -165,8 +165,70 @@ extension Transfers {
         #expect(busy.title.contains("25") && busy.title.contains("2 MB/s"))
         let until = Date()
         let waiting = QueueSummary([item(.waiting(until: until), 500)])
-        #expect(waiting.title.isEmpty && waiting.waitingUntil == until)
-        #expect(QueueSummary([]).title.isEmpty)
+        #expect(waiting.title.isEmpty && waiting.isWaiting && !busy.isWaiting)
+        #expect(QueueSummary([]).title.isEmpty && !QueueSummary([]).isWaiting)
+    }
+
+    private static func today(_ hour: Int, _ minute: Int = 0) -> Date {
+        Calendar.current.date(bySettingHour: hour, minute: minute, second: 0, of: .now)!
+    }
+
+    @Test @MainActor func timeWindowHoldsTheQueue() async throws {
+        let plain = random(1_500_000), q = Queue()
+        defer { q.close() }
+        let files = try Self.files(2, plain)
+        q.clock = Self.today(22)
+        q.manager.window = TimeWindow(enabled: true, start: 60, end: 420)
+        q.manager.enqueue(files)
+        #expect(q.manager.isHeld && q.idle && FakeMega.state.served == 0)
+        #expect(!q.manager.isPreventingSleep)
+        q.manager.keepAwake = true
+        #expect(q.manager.isPreventingSleep)
+
+        // La fascia si apre, poi si chiude a metà download: si ferma e resta in coda.
+        q.manager.speedLimit = 500_000
+        q.clock = Self.today(1)
+        q.manager.enforceWindow()
+        #expect(!q.manager.isHeld && q.manager.items[0].status == .running)
+        try await q.wait { FakeMega.state.served > 0 }
+        q.clock = Self.today(7)
+        q.manager.enforceWindow()
+        try await q.wait { q.idle }
+        #expect(q.manager.isHeld && q.manager.items.allSatisfy { $0.status == .queued })
+        #expect(q.reports.isEmpty)
+
+        // "Scarica adesso" vale per questa coda, non per quella dopo.
+        q.manager.speedLimit = 0
+        q.manager.downloadNow()
+        try await q.wait { q.manager.items.allSatisfy { $0.status == .completed } && q.idle }
+        #expect(try Data(contentsOf: q.dir.appendingPathComponent("1.bin")) == plain)
+        q.manager.clearCompleted()
+        q.manager.enqueue([files[0]])
+        #expect(q.manager.isHeld && q.idle)
+
+        // La scelta resta dopo il riavvio; spegnerla fa partire la coda.
+        q.open()
+        #expect(q.manager.window == TimeWindow(enabled: true, start: 60, end: 420))
+        q.manager.window.enabled = false
+        try await q.wait { q.manager.items.allSatisfy { $0.status == .completed } && q.idle }
+    }
+
+    @Test @MainActor func movingToTheTopTakesPrecedence() async throws {
+        let q = Queue()
+        defer { q.close() }
+        q.manager.speedLimit = 500_000
+        q.manager.enqueue(try Self.files(3, random(400_000)))
+        func names() -> [String] { q.manager.items.map(\.file.name) }
+        #expect(q.manager.items.map(\.status) == [.running, .queued, .queued])
+        q.manager.moveToTop(q.manager.items[2])
+        #expect(names() == ["3.bin", "1.bin", "2.bin"])
+        try await q.wait { q.manager.items[0].status == .running }
+        #expect(q.manager.items[1].status == .queued)
+        q.manager.moveToBottom(q.manager.items[1])
+        #expect(names() == ["3.bin", "2.bin", "1.bin"] && q.manager.items[0].status == .running)
+        q.manager.speedLimit = 0
+        try await q.wait { q.manager.items.allSatisfy { $0.status == .completed } && q.idle }
+        #expect(q.reports.last?.completed == ["3.bin", "2.bin", "1.bin"])
     }
 
     @Test @MainActor func failuresAreReported() async throws {
@@ -205,4 +267,15 @@ extension Transfers {
     #expect(r.title == "5 download completati" && r.body == "a, b, c e altri 2")
     #expect(DownloadReport().isEmpty)
     #expect(DownloadReport(waitingUntil: .now, announcedWait: true).isEmpty)
+}
+
+@Test func timeWindows() {
+    func at(_ h: Int, _ m: Int = 0) -> Date { Calendar.current.date(bySettingHour: h, minute: m, second: 0, of: .now)! }
+    let night = TimeWindow(enabled: true, start: 23 * 60, end: 7 * 60 + 30)
+    #expect(night.allows(at(23)) && night.allows(at(0)) && night.allows(at(7, 29)))
+    #expect(!night.allows(at(7, 30)) && !night.allows(at(12)) && !night.allows(at(22, 59)))
+    let day = TimeWindow(enabled: true, start: 60, end: 120)
+    #expect(day.allows(at(1)) && !day.allows(at(2)) && !day.allows(at(0, 59)))
+    #expect(TimeWindow(enabled: false, start: 60, end: 120).allows(at(12)))
+    #expect(TimeWindow(enabled: true, start: 60, end: 60).allows(at(12)))
 }

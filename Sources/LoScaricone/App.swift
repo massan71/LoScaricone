@@ -51,6 +51,7 @@ struct LoScariconeApp: App {
                     Stepper("Download contemporanei: \(manager.parallel)", value: $manager.parallel, in: 1...6)
                     SpeedLimitPicker(manager: manager)
                     Toggle("Mostra nella barra dei menu", isOn: $menuBar)
+                    TimeWindowSettings(manager: manager)
                     Toggle(isOn: $notifications) {
                         Text("Avvisami quando i download finiscono")
                         Text("Solo se Lo Scaricone non è in primo piano. Serve anche il consenso in Impostazioni di Sistema → Notifiche.")

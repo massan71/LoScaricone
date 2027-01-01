@@ -42,9 +42,22 @@ struct ContentView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(manager.items) { ItemRow(item: $0, manager: manager) }
+                List {
+                    ForEach(manager.items) { item in
+                        ItemRow(item: item, manager: manager)
+                            .contextMenu {
+                                Button("Scarica per primo") { manager.moveToTop(item) }
+                                Button("Scarica per ultimo") { manager.moveToBottom(item) }
+                            }
+                    }
+                    .onMove { manager.move(from: $0, to: $1) }
+                }
             }
             Divider()
+            if manager.isHeld {
+                HeldBanner(manager: manager).padding(10)
+                Divider()
+            }
             if let version = updates.available {
                 UpdateBanner(version: version, updates: updates)
                 Divider()
